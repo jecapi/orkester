@@ -1,0 +1,742 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Orkester — Parallel Claude Code Worktree Launcher
+# ─────────────────────────────────────────────────────────────────────────────
+
+VERSION="0.1.0"
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || realpath "${BASH_SOURCE[0]}")")" && pwd)"
+TEMPLATES_DIR="$SCRIPT_DIR/templates"
+
+# ── Colors ───────────────────────────────────────────────────────────────────
+if [[ -t 1 ]]; then
+  RED='\033[0;31m'
+  GREEN='\033[0;32m'
+  YELLOW='\033[0;33m'
+  BLUE='\033[0;34m'
+  CYAN='\033[0;36m'
+  DIM='\033[2m'
+  BOLD='\033[1m'
+  NC='\033[0m'
+else
+  RED='' GREEN='' YELLOW='' BLUE='' CYAN='' DIM='' BOLD='' NC=''
+fi
+
+banner() {
+  echo ""
+  echo -e "${BOLD}${BLUE}     ██████╗ ██████╗ ██╗  ██╗███████╗███████╗████████╗███████╗██████╗ ${NC}"
+  echo -e "${BOLD}${BLUE}    ██╔═══██╗██╔══██╗██║ ██╔╝██╔════╝██╔════╝╚══██╔══╝██╔════╝██╔══██╗${NC}"
+  echo -e "${BOLD}${BLUE}    ██║   ██║██████╔╝█████╔╝ █████╗  ███████╗   ██║   █████╗  ██████╔╝${NC}"
+  echo -e "${BOLD}${BLUE}    ██║   ██║██╔══██╗██╔═██╗ ██╔══╝  ╚════██║   ██║   ██╔══╝  ██╔══██╗${NC}"
+  echo -e "${BOLD}${BLUE}    ╚██████╔╝██║  ██║██║  ██╗███████╗███████║   ██║   ███████╗██║  ██║${NC}"
+  echo -e "${BOLD}${BLUE}     ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝╚══════╝   ╚═╝   ╚══════╝╚═╝  ╚═╝${NC}"
+  echo -e "${DIM}${CYAN}                ─── parallel claude code conductor ───${NC}"
+  echo -e "${DIM}                          v${VERSION}${NC}"
+  echo ""
+}
+
+info()  { echo -e "${BLUE}[orkester]${NC} $*"; }
+ok()    { echo -e "${GREEN}[orkester]${NC} $*"; }
+warn()  { echo -e "${YELLOW}[orkester]${NC} $*"; }
+err()   { echo -e "${RED}[orkester]${NC} $*" >&2; }
+die()   { err "$@"; exit 1; }
+
+# ── Usage ────────────────────────────────────────────────────────────────────
+usage() {
+  cat <<EOF
+${BOLD}Orkester${NC} — Parallel Claude Code Worktree Launcher
+
+${BOLD}Usage:${NC}
+  orkester <repo-path> <worker-count> [options]
+
+${BOLD}Options:${NC}
+  --base <branch>     Base branch to create worktrees from (default: repo's current branch)
+  --port-base <port>  Assign dev server ports: worker N gets port+N (e.g. --port-base 3000 → 3001, 3002, ...)
+  --setup-only        Create worktrees and branches without launching Ghostty
+  --cleanup           Remove worktrees and delete local branches
+  --cleanup-remote    Like --cleanup, but also delete remote branches
+  --dry-run           Show what would be done without making any changes
+  -v, --version       Show version
+  -h, --help          Show this help
+
+${BOLD}Examples:${NC}
+  orkester ~/dev/myapp 4                        # Launch 4 workers
+  orkester ~/dev/myapp 4 --port-base 3000       # Workers get ports 3001-3004
+  orkester ~/dev/myapp 2 --base main            # 2 workers, branch from main
+  orkester ~/dev/myapp 4 --setup-only           # Set up worktrees without launching Ghostty
+  orkester ~/dev/myapp 4 --dry-run              # Preview what would be created
+  orkester ~/dev/myapp 4 --cleanup              # Tear down workers
+  orkester ~/dev/myapp 4 --cleanup-remote       # Also delete remote branches
+EOF
+}
+
+# ── Arg parsing ──────────────────────────────────────────────────────────────
+REPO_PATH=""
+WORKER_COUNT=""
+BASE_BRANCH=""
+CLEANUP=false
+CLEANUP_REMOTE=false
+PORT_BASE=""
+SETUP_ONLY=false
+DRY_RUN=false
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      banner
+      usage
+      exit 0
+      ;;
+    -v|--version)
+      banner
+      exit 0
+      ;;
+    --base)
+      [[ $# -ge 2 ]] || die "--base requires a value"
+      BASE_BRANCH="$2"
+      shift 2
+      ;;
+    --port-base)
+      [[ $# -ge 2 ]] || die "--port-base requires a value"
+      PORT_BASE="$2"
+      shift 2
+      ;;
+    --cleanup)
+      CLEANUP=true
+      shift
+      ;;
+    --cleanup-remote)
+      CLEANUP=true
+      CLEANUP_REMOTE=true
+      shift
+      ;;
+    --setup-only)
+      SETUP_ONLY=true
+      shift
+      ;;
+    --dry-run)
+      DRY_RUN=true
+      shift
+      ;;
+    -*)
+      die "Unknown option: $1"
+      ;;
+    *)
+      if [[ -z "$REPO_PATH" ]]; then
+        REPO_PATH="$1"
+      elif [[ -z "$WORKER_COUNT" ]]; then
+        WORKER_COUNT="$1"
+      else
+        die "Unexpected argument: $1"
+      fi
+      shift
+      ;;
+  esac
+done
+
+[[ -n "$REPO_PATH" ]]    || { usage; die "Missing <repo-path>"; }
+[[ -n "$WORKER_COUNT" ]] || { usage; die "Missing <worker-count>"; }
+
+# Resolve to absolute path
+REPO_PATH="$(cd "$REPO_PATH" 2>/dev/null && pwd)" || die "Repo path does not exist: $REPO_PATH"
+REPO_NAME="$(basename "$REPO_PATH")"
+REPO_PARENT="$(dirname "$REPO_PATH")"
+ORKESTER_PID_FILE="${TMPDIR:-/tmp}/orkester-${REPO_NAME}.pid"
+
+# Validate worker count is a positive integer
+[[ "$WORKER_COUNT" =~ ^[1-9][0-9]*$ ]] || die "Worker count must be a positive integer, got: $WORKER_COUNT"
+
+# Validate port base if provided
+if [[ -n "$PORT_BASE" ]]; then
+  [[ "$PORT_BASE" =~ ^[0-9]+$ ]] || die "Port base must be a number, got: $PORT_BASE"
+  local_max_port=$((PORT_BASE + WORKER_COUNT))
+  if [[ "$local_max_port" -gt 65535 ]]; then
+    die "Port range overflow: --port-base $PORT_BASE with $WORKER_COUNT workers would assign port $local_max_port (max: 65535)"
+  fi
+  if [[ "$PORT_BASE" -lt 1024 ]]; then
+    warn "Port base $PORT_BASE is in the privileged range (< 1024). Workers may fail to bind."
+  fi
+fi
+
+# ── Preflight ────────────────────────────────────────────────────────────────
+# Making sure you actually have the tools before we trash your repo. You're welcome.
+preflight() {
+  local missing=()
+  local required_cmds=(git claude)
+
+  # Ghostty is only required when actually launching windows
+  if ! $SETUP_ONLY && ! $CLEANUP && ! $DRY_RUN; then
+    required_cmds+=(ghostty)
+  fi
+
+  for cmd in "${required_cmds[@]}"; do
+    if ! command -v "$cmd" &>/dev/null; then
+      missing+=("$cmd")
+    fi
+  done
+
+  # gh is needed for workers to create PRs — warn but don't block
+  if ! command -v gh &>/dev/null; then
+    missing+=("gh")
+  fi
+
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    die "Missing required commands: ${missing[*]}"
+  fi
+
+  # Verify it's a git repo
+  git -C "$REPO_PATH" rev-parse --git-dir &>/dev/null \
+    || die "Not a git repository: $REPO_PATH"
+
+  # Verify gh auth (non-fatal if offline — workers can still do local work)
+  if ! gh auth status &>/dev/null 2>&1; then
+    warn "GitHub CLI not authenticated. Workers won't be able to create PRs."
+    warn "Run 'gh auth login' to fix this."
+  fi
+
+  # Default base branch to current branch
+  if [[ -z "$BASE_BRANCH" ]]; then
+    BASE_BRANCH="$(git -C "$REPO_PATH" branch --show-current)" \
+      || die "Could not determine current branch"
+    [[ -n "$BASE_BRANCH" ]] || die "Repo is in detached HEAD state. Use --base to specify a branch."
+  fi
+
+  # Verify base branch exists
+  git -C "$REPO_PATH" rev-parse --verify "$BASE_BRANCH" &>/dev/null \
+    || die "Base branch does not exist: $BASE_BRANCH"
+
+  info "Repo:    $REPO_PATH"
+  info "Base:    $BASE_BRANCH"
+  info "Workers: $WORKER_COUNT"
+  if [[ -n "$PORT_BASE" ]]; then
+    info "Ports:   $((PORT_BASE + 1))-$((PORT_BASE + WORKER_COUNT))"
+  fi
+  if $SETUP_ONLY; then
+    info "Mode:    setup-only (no Ghostty launch)"
+  fi
+  if $DRY_RUN; then
+    info "Mode:    dry-run (no changes will be made)"
+  fi
+}
+
+# ── Cleanup ──────────────────────────────────────────────────────────────────
+# The janitor. Mops up worktrees and branches so you can pretend none of this happened.
+do_cleanup() {
+  # Kill Ghostty instance(s) launched by orkester
+  if [[ -f "$ORKESTER_PID_FILE" ]]; then
+    local pid
+    while IFS= read -r pid; do
+      if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+        info "Stopping Ghostty (PID $pid)..."
+        kill "$pid" 2>/dev/null || true
+      fi
+    done < "$ORKESTER_PID_FILE"
+    rm -f "$ORKESTER_PID_FILE"
+    sleep 1
+  fi
+
+  info "Cleaning up workers for ${REPO_NAME}..."
+
+  local worktree_path branch
+  for i in $(seq 1 "$WORKER_COUNT"); do
+    worktree_path="$REPO_PARENT/${REPO_NAME}-worker-${i}"
+    branch="claude/worker-${i}"
+
+    # Remove worktree
+    if [[ -d "$worktree_path" ]]; then
+      info "Removing worktree: $worktree_path"
+      if ! git -C "$REPO_PATH" worktree remove --force "$worktree_path" 2>/dev/null; then
+        warn "Failed to remove worktree: $worktree_path (may need manual cleanup)"
+      fi
+    fi
+
+    # Delete local branch
+    if git -C "$REPO_PATH" show-ref --verify --quiet "refs/heads/$branch" 2>/dev/null; then
+      info "Deleting local branch: $branch"
+      if ! git -C "$REPO_PATH" branch -D "$branch" 2>/dev/null; then
+        warn "Failed to delete branch: $branch"
+      fi
+    fi
+
+    # Delete remote branch
+    if $CLEANUP_REMOTE; then
+      if git -C "$REPO_PATH" ls-remote --heads origin "$branch" 2>/dev/null | grep -q "$branch"; then
+        info "Deleting remote branch: $branch"
+        if ! git -C "$REPO_PATH" push origin --delete "$branch" 2>/dev/null; then
+          warn "Failed to delete remote branch: $branch"
+        fi
+      fi
+    fi
+  done
+
+  git -C "$REPO_PATH" worktree prune
+  ok "Cleanup complete."
+}
+
+# ── Escape helpers ───────────────────────────────────────────────────────────
+
+# Escape a string for use as a sed replacement (with | delimiter)
+sed_escape() {
+  local s="$1"
+  # Escape: backslash, pipe (our delimiter), ampersand
+  s="${s//\\/\\\\}"
+  s="${s//|/\\|}"
+  s="${s//&/\\&}"
+  printf '%s' "$s"
+}
+
+# ── Render template ─────────────────────────────────────────────────────────
+render_worker_context() {
+  local worker_num="$1"
+  local branch="$2"
+  local base="$3"
+  local num_workers="$4"
+  local output="$5"
+  local port="$6"
+
+  local escaped_branch escaped_base
+  escaped_branch="$(sed_escape "$branch")"
+  escaped_base="$(sed_escape "$base")"
+
+  sed \
+    -e "s|{{WORKER_NUM}}|${worker_num}|g" \
+    -e "s|{{BRANCH}}|${escaped_branch}|g" \
+    -e "s|{{BASE_BRANCH}}|${escaped_base}|g" \
+    -e "s|{{NUM_WORKERS}}|${num_workers}|g" \
+    "$TEMPLATES_DIR/CLAUDE.md" > "$output"
+
+  # Append port section if a port was assigned
+  if [[ -n "$port" ]]; then
+    cat >> "$output" <<EOF
+
+## Dev Server Port: $port
+Your assigned \`PORT\` is **$port**. It is already set in your environment.
+When running a dev server (\`npm run dev\`, \`next dev\`, etc.) it will automatically bind to this port.
+If a framework ignores \`PORT\`, pass it explicitly (e.g. \`--port $port\`).
+EOF
+  fi
+}
+
+# ── Dry run ──────────────────────────────────────────────────────────────────
+do_dry_run() {
+  info "Dry run — the following actions would be performed:"
+  echo ""
+
+  local branch worktree_path worker_port
+  for i in $(seq 1 "$WORKER_COUNT"); do
+    branch="claude/worker-${i}"
+    worktree_path="$REPO_PARENT/${REPO_NAME}-worker-${i}"
+
+    info "── Worker $i ──────────────────────────────────"
+
+    if git -C "$REPO_PATH" show-ref --verify --quiet "refs/heads/$branch" 2>/dev/null; then
+      info "  Branch $branch already exists (would reuse)"
+    else
+      info "  Would create branch: $branch from $BASE_BRANCH"
+    fi
+
+    if [[ -d "$worktree_path" ]]; then
+      info "  Worktree already exists: $worktree_path (would reuse)"
+    else
+      info "  Would create worktree: $worktree_path"
+    fi
+
+    if [[ -n "$PORT_BASE" ]]; then
+      worker_port=$((PORT_BASE + i))
+      info "  Would assign port: $worker_port"
+    fi
+
+    # Check for env files that would be copied
+    local env_count=0
+    for envfile in "$REPO_PATH"/.env*; do
+      [[ -f "$envfile" ]] || continue
+      local fname
+      fname="$(basename "$envfile")"
+      case "$fname" in
+        .envrc|*.example|*.sample|*.template) continue ;;
+      esac
+      env_count=$((env_count + 1))
+    done
+    if [[ $env_count -gt 0 ]]; then
+      info "  Would copy $env_count .env file(s)"
+    fi
+
+    info "  Would create .claude/CLAUDE.md and .claude/settings.local.json"
+
+    if [[ -f "$REPO_PATH/package.json" ]]; then
+      info "  Would install dependencies"
+    fi
+
+    echo ""
+  done
+
+  if ! $SETUP_ONLY; then
+    info "Would launch Ghostty with $WORKER_COUNT tiled panes"
+  else
+    info "Setup-only mode — no Ghostty launch"
+  fi
+}
+
+# ── Setup workers ────────────────────────────────────────────────────────────
+# The assembly line. Branches, worktrees, env files, dependencies — the whole circus.
+setup_workers() {
+  local branch worktree_path env_count worker_port fname
+  for i in $(seq 1 "$WORKER_COUNT"); do
+    branch="claude/worker-${i}"
+    worktree_path="$REPO_PARENT/${REPO_NAME}-worker-${i}"
+
+    info "── Worker $i ──────────────────────────────────"
+
+    # Create branch from base (if it doesn't exist)
+    if git -C "$REPO_PATH" show-ref --verify --quiet "refs/heads/$branch" 2>/dev/null; then
+      warn "Branch $branch already exists, reusing"
+    else
+      info "Creating branch: $branch from $BASE_BRANCH"
+      git -C "$REPO_PATH" branch "$branch" "$BASE_BRANCH"
+    fi
+
+    # Create worktree (if it doesn't exist)
+    if [[ -d "$worktree_path" ]]; then
+      warn "Worktree already exists: $worktree_path"
+    else
+      info "Creating worktree: $worktree_path"
+      git -C "$REPO_PATH" worktree add "$worktree_path" "$branch"
+    fi
+
+    # .env files are gitignored, so worktrees don't get them automatically
+    env_count=0
+    for envfile in "$REPO_PATH"/.env*; do
+      [[ -f "$envfile" ]] || continue
+      fname="$(basename "$envfile")"
+      # Skip non-secret files that don't need copying
+      case "$fname" in
+        .envrc|*.example|*.sample|*.template) continue ;;
+      esac
+      if [[ ! -f "$worktree_path/$fname" ]]; then
+        cp "$envfile" "$worktree_path/$fname"
+        env_count=$((env_count + 1))
+      fi
+    done
+    if [[ $env_count -gt 0 ]]; then
+      info "Copied $env_count .env file(s)"
+    fi
+
+    # Set up .claude directory
+    mkdir -p "$worktree_path/.claude"
+
+    # Copy settings.local.json: prefer repo's own, fall back to template
+    if [[ -f "$REPO_PATH/.claude/settings.local.json" ]]; then
+      cp "$REPO_PATH/.claude/settings.local.json" "$worktree_path/.claude/settings.local.json"
+      info "Copied repo's .claude/settings.local.json"
+    elif [[ -f "$TEMPLATES_DIR/settings.local.json" ]]; then
+      cp "$TEMPLATES_DIR/settings.local.json" "$worktree_path/.claude/settings.local.json"
+      info "Copied template settings.local.json"
+    fi
+
+    # Render worker context
+    worker_port=""
+    if [[ -n "$PORT_BASE" ]]; then
+      worker_port=$((PORT_BASE + i))
+    fi
+    render_worker_context "$i" "$branch" "$BASE_BRANCH" "$WORKER_COUNT" \
+      "$worktree_path/.claude/CLAUDE.md" "$worker_port"
+    info "Created .claude/CLAUDE.md"
+
+    # Install dependencies if package.json exists
+    if [[ -f "$worktree_path/package.json" ]]; then
+      info "Installing dependencies..."
+      if [[ -f "$worktree_path/bun.lockb" ]] || [[ -f "$worktree_path/bun.lock" ]]; then
+        (cd "$worktree_path" && bun install 2>&1 | tail -1)
+      elif [[ -f "$worktree_path/pnpm-lock.yaml" ]]; then
+        (cd "$worktree_path" && pnpm install --prefer-offline 2>&1 | tail -1)
+      elif [[ -f "$worktree_path/yarn.lock" ]]; then
+        (cd "$worktree_path" && yarn install --prefer-offline 2>&1 | tail -1)
+      else
+        (cd "$worktree_path" && npm install --prefer-offline --no-audit --no-fund 2>&1 | tail -1)
+      fi
+    fi
+
+    ok "Worker $i ready at $worktree_path"
+    echo ""
+  done
+}
+
+# ── Launch Ghostty tiled window (macOS) ─────────────────────────────────────
+# What follows is AppleScript — the unholy duct tape of macOS automation.
+# Ghostty has no CLI for split panes, so we fake keyboard shortcuts via
+# the Accessibility API like absolute barbarians.
+#
+# Yes, we're simulating Cmd+D keypresses. Yes, it's fragile. Yes, it works.
+# If you know a better way, PRs are open. If you say "use tmux", you're banned.
+#
+# Requires: Accessibility permissions (because apparently pressing keys
+#           on your own computer needs Apple's blessing).
+#
+# Magic numbers courtesy of Apple's 1984 keyboard mapping that they
+# never bothered to document properly. You're welcome.
+# Key codes: D=2, [=33, ]=30, Return=36
+#   Cmd+D       = new_split:right
+#   Cmd+Shift+D = new_split:down
+#   Cmd+[       = goto_split:previous
+#   Cmd+]       = goto_split:next
+#
+# Layouts:
+#   2: [W1 | W2]
+#   3: [W1 | W2] / [  W3  ]
+#   4: [W1 | W2] / [W3 | W4]
+#   5+: alternating right/down splits — throwing spaghetti at the wall
+#
+launch_ghostty_tiled_macos() {
+  local launcher_dir="$1"
+
+  # Open Ghostty with the dispatcher — first pane claims worker-1 automatically.
+  info "Opening Ghostty with workers..."
+  open -na Ghostty --args --title=Orkester --window-save-state=never --command="$launcher_dir/dispatcher.sh"
+
+  if [[ "$WORKER_COUNT" -eq 1 ]]; then
+    sleep 1
+    pgrep -n -x ghostty > "$ORKESTER_PID_FILE" 2>/dev/null || true
+    return
+  fi
+
+  info "Waiting for Ghostty to start..."
+  sleep 2
+
+  # Save PID of the Ghostty instance we launched
+  pgrep -n -x ghostty > "$ORKESTER_PID_FILE" 2>/dev/null || true
+
+  info "Creating tiled layout with $WORKER_COUNT panes..."
+  warn "This requires Accessibility permissions for your terminal."
+  warn "They mostly don't grant at first. Mostly."
+  warn "If splits don't appear: System Settings > Privacy & Security > Accessibility"
+
+  local script_file="$launcher_dir/create-splits.scpt"
+
+  # Each split inherits --command=dispatcher.sh, which atomically claims the
+  # next worker via mkdir. No keystroke typing needed — just create the layout.
+  case "$WORKER_COUNT" in
+    2)
+      # Layout: [W1 | W2]
+      cat > "$script_file" <<ASCRIPT
+tell application "Ghostty" to activate
+delay 0.5
+tell application "System Events"
+  key code 2 using {command down}
+end tell
+ASCRIPT
+      ;;
+    3)
+      # Layout: [W1 | W2] on top, [W3] full width bottom
+      cat > "$script_file" <<ASCRIPT
+tell application "Ghostty" to activate
+delay 0.5
+tell application "System Events"
+  -- Split down from W1 for W3 (bottom full width)
+  key code 2 using {command down, shift down}
+  delay 0.5
+  -- Navigate back to W1 (top pane)
+  key code 33 using {command down}
+  delay 0.3
+  -- Split right from W1 for W2
+  key code 2 using {command down}
+end tell
+ASCRIPT
+      ;;
+    4)
+      # Layout: [W1 | W2] on top, [W3 | W4] on bottom
+      cat > "$script_file" <<ASCRIPT
+tell application "Ghostty" to activate
+delay 0.5
+tell application "System Events"
+  -- Split right from W1 for W2
+  key code 2 using {command down}
+  delay 0.5
+  -- Navigate back to W1
+  key code 33 using {command down}
+  delay 0.3
+  -- Split down from W1 for W3
+  key code 2 using {command down, shift down}
+  delay 0.5
+  -- Navigate to W2 (next from W3 in tree order)
+  key code 30 using {command down}
+  delay 0.3
+  -- Split down from W2 for W4
+  key code 2 using {command down, shift down}
+end tell
+ASCRIPT
+      ;;
+    *)
+      # 5+ workers: alternating right/down splits. At this point we're
+      # just throwing spaghetti at the wall and hoping Ghostty catches it.
+      warn "Layout for $WORKER_COUNT workers is experimental — good luck."
+      warn "Consider using --setup-only and arranging terminals manually."
+      {
+        echo 'tell application "Ghostty" to activate'
+        echo 'delay 0.5'
+        echo 'tell application "System Events"'
+        for i in $(seq 2 "$WORKER_COUNT"); do
+          if (( i % 2 == 0 )); then
+            echo '  key code 2 using {command down}'
+          else
+            echo '  key code 2 using {command down, shift down}'
+          fi
+          echo '  delay 0.5'
+        done
+        echo 'end tell'
+      } > "$script_file"
+      ;;
+  esac
+
+  if ! osascript "$script_file" 2>/dev/null; then
+    warn "AppleScript failed — check Accessibility permissions (thanks, Apple)"
+    warn "System Settings > Privacy & Security > Accessibility"
+  else
+    info "Tiled layout created (against all odds)"
+  fi
+}
+
+# ── Temp directory cleanup ────────────────────────────────────────────────────
+LAUNCHER_DIR=""
+CLAIM_DIR=""
+wait_for_claims() {
+  if [[ -z "$CLAIM_DIR" || -z "$WORKER_COUNT" ]]; then
+    return
+  fi
+  local waited=0
+  while [[ "$(find "$CLAIM_DIR" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l)" -lt "$WORKER_COUNT" ]]; do
+    sleep 1
+    waited=$((waited + 1))
+    if [[ $waited -ge 30 ]]; then
+      warn "Timed out waiting for all workers to start"
+      break
+    fi
+  done
+}
+cleanup_launcher() {
+  if [[ -n "$LAUNCHER_DIR" && -d "$LAUNCHER_DIR" ]]; then
+    wait_for_claims
+    rm -rf "$LAUNCHER_DIR"
+  fi
+}
+trap cleanup_launcher EXIT
+
+# ── Launch Ghostty windows ──────────────────────────────────────────────────
+# The part where we pray to the Accessibility gods and hope for the best.
+launch_windows() {
+  info "Launching Ghostty windows..."
+  echo ""
+
+  LAUNCHER_DIR="$(mktemp -d "${TMPDIR:-/tmp}/orkester-XXXXXX")"
+
+  # Create a dispatcher script that atomically claims the next unclaimed worker.
+  # Ghostty inherits --command across split panes, so every pane runs the same
+  # script. Each instance races to mkdir a claim directory — the winner gets
+  # that worker number. Atomic, no race conditions, no keystroke fragility.
+  local dispatcher="$LAUNCHER_DIR/dispatcher.sh"
+  CLAIM_DIR="$LAUNCHER_DIR/claims"
+  local claim_dir="$CLAIM_DIR"
+  mkdir -p "$claim_dir"
+
+  if [[ -n "$PORT_BASE" ]]; then
+    cat > "$dispatcher" <<DISPATCHER
+#!/usr/bin/env bash
+for i in \$(seq 1 $WORKER_COUNT); do
+  if mkdir "$claim_dir/worker-\$i" 2>/dev/null; then
+    export PORT=\$(($PORT_BASE + \$i))
+    cd "$REPO_PARENT/${REPO_NAME}-worker-\$i" && exec claude
+  fi
+done
+echo "No unclaimed workers available"
+sleep 5
+DISPATCHER
+  else
+    cat > "$dispatcher" <<DISPATCHER
+#!/usr/bin/env bash
+for i in \$(seq 1 $WORKER_COUNT); do
+  if mkdir "$claim_dir/worker-\$i" 2>/dev/null; then
+    cd "$REPO_PARENT/${REPO_NAME}-worker-\$i" && exec claude
+  fi
+done
+echo "No unclaimed workers available"
+sleep 5
+DISPATCHER
+  fi
+  chmod +x "$dispatcher"
+
+  if [[ "$(uname)" == "Darwin" ]]; then
+    launch_ghostty_tiled_macos "$LAUNCHER_DIR"
+  else
+    # Linux: separate windows. Honestly the saner approach.
+    > "$ORKESTER_PID_FILE"
+    for i in $(seq 1 "$WORKER_COUNT"); do
+      ghostty --window-save-state=never --command="$LAUNCHER_DIR/dispatcher.sh" &
+      echo "$!" >> "$ORKESTER_PID_FILE"
+      sleep 0.5
+    done
+  fi
+
+  echo ""
+  ok "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  ok " ${BOLD}Orkester launched $WORKER_COUNT workers${NC}"
+  ok ""
+  for i in $(seq 1 "$WORKER_COUNT"); do
+    ok "  Worker $i: ${REPO_PARENT}/${REPO_NAME}-worker-${i}"
+    ok "  Branch:   claude/worker-${i}"
+    if [[ -n "$PORT_BASE" ]]; then
+      ok "  Port:     $((PORT_BASE + i))"
+    fi
+  done
+  ok ""
+  ok " Base branch: $BASE_BRANCH"
+  ok " Cleanup:     orkester $REPO_PATH $WORKER_COUNT --cleanup"
+  ok "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+}
+
+# ── Print summary (for setup-only mode) ──────────────────────────────────────
+print_summary() {
+  echo ""
+  ok "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+  ok " ${BOLD}Orkester set up $WORKER_COUNT workers${NC}"
+  ok ""
+  for i in $(seq 1 "$WORKER_COUNT"); do
+    ok "  Worker $i: ${REPO_PARENT}/${REPO_NAME}-worker-${i}"
+    ok "  Branch:   claude/worker-${i}"
+    if [[ -n "$PORT_BASE" ]]; then
+      ok "  Port:     $((PORT_BASE + i))"
+    fi
+  done
+  ok ""
+  ok " Base branch: $BASE_BRANCH"
+  ok " To launch Claude in a worktree:"
+  ok "   cd ${REPO_PARENT}/${REPO_NAME}-worker-1 && claude"
+  ok " Cleanup: orkester $REPO_PATH $WORKER_COUNT --cleanup"
+  ok "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+}
+
+# ── Main ─────────────────────────────────────────────────────────────────────
+main() {
+  banner
+  preflight
+
+  if $DRY_RUN; then
+    do_dry_run
+    exit 0
+  fi
+
+  if $CLEANUP; then
+    do_cleanup
+    exit 0
+  fi
+
+  setup_workers
+
+  if $SETUP_ONLY; then
+    print_summary
+  else
+    launch_windows
+  fi
+}
+
+main

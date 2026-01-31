@@ -1,0 +1,8 @@
+.DS_Store
+*.swp
+*.swo
+*~
+*.log
+.idea/
+.vscode/
+.claude/settings.local.json
